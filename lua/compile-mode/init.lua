@@ -21,7 +21,7 @@
 ---@field bang?  boolean
 ---@field count? integer
 
-local a = require("plenary.async")
+local async = vim.async
 local errors = require("compile-mode.errors")
 local utils = require("compile-mode.utils")
 local log = require("compile-mode.log")
@@ -49,6 +49,10 @@ local error_cursor = 0
 ---Whether or not to preview the error under the cursor.
 local in_next_error_mode = false
 local has_auto_jumped = false
+
+-- Forward declarations for async functions that are called inline from other tasks.
+local parse_errors ---@type async fun(bufnr: integer, start_line: integer, end_line: integer)
+local interrupt ---@type async fun()
 
 --- UTILITY FUNCTIONS
 
@@ -167,8 +171,9 @@ local function goto_file(same_window)
 	end
 end
 
----@type fun(cmd: string, bufnr: integer, param: CommandParam): integer, integer, integer, boolean
-local runjob = a.wrap(
+---@type async fun(cmd: string, bufnr: integer, param: CommandParam): integer, integer, integer, boolean
+local runjob = async.wrap(
+	4,
 	---@param cmd string
 	---@param bufnr integer
 	---@param param CommandParam
@@ -184,7 +189,7 @@ local runjob = a.wrap(
 		local line_limit_exceeded = false
 		local job_id
 
-		local on_either = a.void(function(_, data)
+		local on_either = utils.void(function(_, data)
 			if is_exited or not data or #data < 1 or (#data == 1 and data[1] == "") then
 				return
 			end
@@ -234,7 +239,7 @@ local runjob = a.wrap(
 
 			ansi.buf_set_lines(bufnr, -2, -1, new_lines)
 			utils.wait()
-			M._parse_errors(bufnr, line_count - 1, line_count - 1 + #new_lines)
+			parse_errors(bufnr, line_count - 1, line_count - 1 + #new_lines)
 
 			if line_limit_exceeded then
 				vim.fn.jobstop(job_id)
@@ -278,8 +283,7 @@ local runjob = a.wrap(
 				vim.fn.jobstop(job_id)
 			end,
 		})
-	end,
-	4
+	end
 )
 
 ---Get the current time, formatted.
@@ -296,145 +300,143 @@ end
 
 ---Run `command` and place the results in the "Compilation" buffer.
 ---
----@type fun(command: string, param: CommandParam)
-local runcommand = a.void(
-	---@param command string
-	---@param param CommandParam
-	function(command, param)
-		local config = require("compile-mode.config.internal")
+---@async
+---@param command string
+---@param param CommandParam
+local function runcommand(command, param)
+	local config = require("compile-mode.config.internal")
 
-		log.debug("calling runcommand()")
+	log.debug("calling runcommand()")
 
-		if config.ask_about_save and utils.ask_to_save(param.smods or {}) then
-			return
-		end
-
-		error_cursor = 0
-		errors.error_list = {}
-		cdir.dir_changes = {}
-		has_auto_jumped = false
-		utils.clear_diagnostics()
-
-		if vim.g.compile_job_id then
-			if config.ask_to_interrupt then
-				local response = vim.fn.confirm("Interrupt running process?", "&Yes\n&No")
-				if response ~= 1 then
-					return
-				end
-			end
-
-			M.interrupt()
-
-			utils.delay(1000)
-		end
-
-		if config.bang_expansion then
-			command = vim.fn.expandcmd(command)
-		end
-
-		local error = errors.parse(command, 4)
-		if error then
-			errors.error_list[4] = error
-		end
-
-		log.debug("opening compilation buffer...")
-
-		local prev_win = vim.api.nvim_get_current_win()
-		local bufnr = utils.split_unless_open(
-			{ fname = config.buffer_name },
-			vim.tbl_extend("force", param.smods or {}, { noswapfile = true }),
-			param.count
-		)
-		utils.wait()
-
-		utils.clear_highlights(bufnr)
-
-		if config.focus_compilation_buffer then
-			vim.api.nvim_set_current_win(vim.fn.win_findbuf(bufnr)[1])
-		else
-			vim.api.nvim_set_current_win(prev_win)
-		end
-
-		log.fmt_debug("bufnr = %d", bufnr)
-
-		utils.buf_set_opt(bufnr, "buftype", "nofile")
-		utils.buf_set_opt(bufnr, "buflisted", not config.hidden_buffer)
-
-		-- reset compilation buffer
-		set_lines(bufnr, 0, -1, {})
-		utils.wait()
-
-		vim.b[bufnr].compilation_main_buffer = true
-		utils.buf_set_opt(bufnr, "filetype", "compilation")
-
-		set_lines(bufnr, 0, 0, {
-			"vim: filetype=compilation:path+=" .. default_dir(),
-			"Compilation started at " .. time(),
-			"",
-			command,
-		})
-
-		utils.wait()
-		M._parse_errors(bufnr, 0, -1)
-		errors.highlight(bufnr)
-
-		log.fmt_debug("running command: %s", command)
-
-		local start_time = vim.loop.hrtime()
-
-		local line_count, code, job_id, line_limit_exceeded = runjob(command, bufnr, param)
-
-		local elapsed = (vim.loop.hrtime() - start_time) / 1e9
-
-		if job_id ~= vim.g.compile_job_id then
-			return
-		end
-		vim.g.compile_job_id = nil
-
-		ansi.flush(bufnr)
-
-		if line_count == 0 then
-			trim_line_metadata(set_lines(bufnr, -1, -1, { "" }))
-		end
-
-		local compilation_message
-		if line_limit_exceeded then
-			compilation_message = "Compilation terminated: max_lines reached"
-		elseif code == exit_code.SUCCESS then
-			compilation_message = "Compilation finished"
-		elseif code == exit_code.SIGSEGV then
-			compilation_message = "Compilation segmentation fault (core dumped)"
-		elseif code == exit_code.SIGTERM then
-			compilation_message = "Compilation terminated"
-		else
-			compilation_message = "Compilation exited abnormally with code " .. tostring(code)
-		end
-		vim.g.compilation_exit_code = code
-		vim.cmd.redrawstatus()
-
-		local fmt_elapsed = string.format(", duration %.2f s", elapsed)
-
-		set_lines(bufnr, -1, -1, {
-			compilation_message .. " at " .. time() .. fmt_elapsed,
-			"",
-		}, false)
-
-		if not param.smods or not param.smods.silent then
-			vim.notify(compilation_message)
-		end
-
-		vim.api.nvim_exec_autocmds("User", {
-			pattern = "CompilationFinished",
-			data = {
-				command = command,
-				code = code,
-				bufnr = bufnr,
-			},
-		})
-
-		utils.wait()
+	if config.ask_about_save and utils.ask_to_save(param.smods or {}) then
+		return
 	end
-)
+
+	error_cursor = 0
+	errors.error_list = {}
+	cdir.dir_changes = {}
+	has_auto_jumped = false
+	utils.clear_diagnostics()
+
+	if vim.g.compile_job_id then
+		if config.ask_to_interrupt then
+			local response = vim.fn.confirm("Interrupt running process?", "&Yes\n&No")
+			if response ~= 1 then
+				return
+			end
+		end
+
+		interrupt()
+
+		utils.delay(1000)
+	end
+
+	if config.bang_expansion then
+		command = vim.fn.expandcmd(command)
+	end
+
+	local error = errors.parse(command, 4)
+	if error then
+		errors.error_list[4] = error
+	end
+
+	log.debug("opening compilation buffer...")
+
+	local prev_win = vim.api.nvim_get_current_win()
+	local bufnr = utils.split_unless_open(
+		{ fname = config.buffer_name },
+		vim.tbl_extend("force", param.smods or {}, { noswapfile = true }),
+		param.count
+	)
+	utils.wait()
+
+	utils.clear_highlights(bufnr)
+
+	if config.focus_compilation_buffer then
+		vim.api.nvim_set_current_win(vim.fn.win_findbuf(bufnr)[1])
+	else
+		vim.api.nvim_set_current_win(prev_win)
+	end
+
+	log.fmt_debug("bufnr = %d", bufnr)
+
+	utils.buf_set_opt(bufnr, "buftype", "nofile")
+	utils.buf_set_opt(bufnr, "buflisted", not config.hidden_buffer)
+
+	-- reset compilation buffer
+	set_lines(bufnr, 0, -1, {})
+	utils.wait()
+
+	vim.b[bufnr].compilation_main_buffer = true
+	utils.buf_set_opt(bufnr, "filetype", "compilation")
+
+	set_lines(bufnr, 0, 0, {
+		"vim: filetype=compilation:path+=" .. default_dir(),
+		"Compilation started at " .. time(),
+		"",
+		command,
+	})
+
+	utils.wait()
+	parse_errors(bufnr, 0, -1)
+	errors.highlight(bufnr)
+
+	log.fmt_debug("running command: %s", command)
+
+	local start_time = vim.loop.hrtime()
+
+	local line_count, code, job_id, line_limit_exceeded = runjob(command, bufnr, param)
+
+	local elapsed = (vim.loop.hrtime() - start_time) / 1e9
+
+	if job_id ~= vim.g.compile_job_id then
+		return
+	end
+	vim.g.compile_job_id = nil
+
+	ansi.flush(bufnr)
+
+	if line_count == 0 then
+		trim_line_metadata(set_lines(bufnr, -1, -1, { "" }))
+	end
+
+	local compilation_message
+	if line_limit_exceeded then
+		compilation_message = "Compilation terminated: max_lines reached"
+	elseif code == exit_code.SUCCESS then
+		compilation_message = "Compilation finished"
+	elseif code == exit_code.SIGSEGV then
+		compilation_message = "Compilation segmentation fault (core dumped)"
+	elseif code == exit_code.SIGTERM then
+		compilation_message = "Compilation terminated"
+	else
+		compilation_message = "Compilation exited abnormally with code " .. tostring(code)
+	end
+	vim.g.compilation_exit_code = code
+	vim.cmd.redrawstatus()
+
+	local fmt_elapsed = string.format(", duration %.2f s", elapsed)
+
+	set_lines(bufnr, -1, -1, {
+		compilation_message .. " at " .. time() .. fmt_elapsed,
+		"",
+	}, false)
+
+	if not param.smods or not param.smods.silent then
+		vim.notify(compilation_message)
+	end
+
+	vim.api.nvim_exec_autocmds("User", {
+		pattern = "CompilationFinished",
+		data = {
+			command = command,
+			code = code,
+			bufnr = bufnr,
+		},
+	})
+
+	utils.wait()
+end
 
 ---Create a command that takes some action on the next/previous error from the current error cursor.
 ---The command is repeated equal to the `count` that it receives, which defaults to `1`.
@@ -450,7 +452,7 @@ local runcommand = a.void(
 ---@return fun(param: CommandParam?) command an async callback that performs the created action
 local function act_from_current_error(action, direction, different_file)
 	local name = (action == "jump" and "" or "move_to_") .. direction .. "_" .. (different_file and "file" or "error")
-	return a.void(function(param)
+	return utils.void(function(param)
 		local config = require("compile-mode.config.internal")
 
 		log.debug("calling " .. name .. "()")
@@ -607,60 +609,63 @@ end
 
 ---Prompt for (or get by parameter) a command and run it.
 ---
----@type fun(param: CommandParam?)
-M.compile = a.void(
-	---@param param CommandParam?
-	function(param)
-		local config = require("compile-mode.config.internal")
+---@async
+---@param param CommandParam?
+local function compile(param)
+	local config = require("compile-mode.config.internal")
 
-		log.debug("calling compile()")
+	log.debug("calling compile()")
 
-		param = param or {}
+	param = param or {}
 
-		local command = param.args
-		if not command or command == "" then
-			local input_completion_func = "CompileInputComplete"
-			if package.loaded["cmp_cmdline_prompt"] or config.input_word_completion then
-				input_completion_func = "CompileInputCompleteWord"
-			end
-
-			local buf = vim.api.nvim_get_current_buf()
-			local ft = vim.bo[buf].filetype
-			---@type string
-			local default_cmd = vim.g.compile_command
-			if not default_cmd then
-				if type(config.default_command) == "table" then
-					default_cmd = config.default_command[ft] or config.default_command["*"] or ""
-				elseif type(config.default_command) == "function" then
-					default_cmd = config.default_command(ft) or ""
-				else
-					default_cmd = config.default_command or ""
-				end
-			end
-
-			command = utils.input({
-				prompt = "Compile command: ",
-				default = default_cmd,
-				completion = ("customlist,%s"):format(input_completion_func),
-			})
+	local command = param.args
+	if not command or command == "" then
+		local input_completion_func = "CompileInputComplete"
+		if package.loaded["cmp_cmdline_prompt"] or config.input_word_completion then
+			input_completion_func = "CompileInputCompleteWord"
 		end
 
-		if command == nil then
-			return
+		local buf = vim.api.nvim_get_current_buf()
+		local ft = vim.bo[buf].filetype
+		---@type string
+		local default_cmd = vim.g.compile_command
+		if not default_cmd then
+			if type(config.default_command) == "table" then
+				default_cmd = config.default_command[ft] or config.default_command["*"] or ""
+			elseif type(config.default_command) == "function" then
+				default_cmd = config.default_command(ft) or ""
+			else
+				default_cmd = config.default_command or ""
+			end
 		end
 
-		vim.g.compile_command = command
-		cdir.compilation_directory = vim.g.compilation_directory or vim.fn.getcwd()
-
-		runcommand(command, param)
-		vim.g.compilation_directory = nil
+		command = utils.input({
+			prompt = "Compile command: ",
+			default = default_cmd,
+			completion = ("customlist,%s"):format(input_completion_func),
+		})
 	end
-)
+
+	if command == nil then
+		return
+	end
+
+	vim.g.compile_command = command
+	cdir.compilation_directory = vim.g.compilation_directory or vim.fn.getcwd()
+	vim.g.compilation_directory = nil
+
+	runcommand(command, param)
+end
+
+---Prompt for (or get by parameter) a command and run it.
+---
+---@type fun(param: CommandParam?)
+M.compile = utils.void(compile)
 
 ---Rerun the last command.
 ---
 ---@type fun(param: CommandParam?)
-M.recompile = a.void(
+M.recompile = utils.void(
 	---@param param CommandParam?
 	function(param)
 		local config = require("compile-mode.config.internal")
@@ -672,7 +677,7 @@ M.recompile = a.void(
 		if vim.g.compile_command then
 			runcommand(vim.g.compile_command, param)
 		elseif config.recompile_no_fail then
-			M.compile(param)
+			compile(param)
 		else
 			vim.notify("Cannot recompile without previous command; compile first", vim.log.levels.ERROR)
 		end
@@ -682,7 +687,7 @@ M.recompile = a.void(
 ---Jump to the Nth error in the error list, based on the count
 ---
 ---@type fun(param: CommandParam?)
-M.first_error = a.void(
+M.first_error = utils.void(
 	---@param param CommandParam?
 	function(param)
 		local config = require("compile-mode.config.internal")
@@ -726,7 +731,7 @@ M.first_error = a.void(
 ---Jump to the current error in the error list
 ---
 ---@type fun(param: CommandParam?)
-M.current_error = a.void(
+M.current_error = utils.void(
 	---@param param CommandParam?
 	function(param)
 		log.debug("calling current_error()")
@@ -758,7 +763,7 @@ M.prev_error = act_from_current_error("jump", "prev", false)
 ---Load all compilation errors into the quickfix list, replacing the existing list.
 ---
 ---@type fun()
-M.send_to_qflist = a.void(function()
+M.send_to_qflist = utils.void(function()
 	log.debug("calling send_to_qflist()")
 
 	vim.api.nvim_exec_autocmds("QuickFixCmdPre", {})
@@ -769,7 +774,7 @@ end)
 ---Load all compilation errors into the quickfix list, appending onto the existing list.
 ---
 ---@type fun()
-M.add_to_qflist = a.void(function()
+M.add_to_qflist = utils.void(function()
 	log.debug("calling add_to_qflist()")
 
 	vim.api.nvim_exec_autocmds("QuickFixCmdPre", {})
@@ -788,7 +793,7 @@ end
 ---Go to the error on the current line.
 ---
 ---@type fun(param: CommandParam?)
-M.goto_error = a.void(
+M.goto_error = utils.void(
 	---@param param CommandParam?
 	function(param)
 		log.debug("calling goto_error()")
@@ -817,7 +822,7 @@ M.goto_error = a.void(
 ---Print information about the error on the current line.
 ---
 ---@type fun()
-M.debug_error = a.void(function()
+M.debug_error = utils.void(function()
 	log.debug("calling debug_error()")
 
 	local linenum = unpack(vim.api.nvim_win_get_cursor(0))
@@ -832,8 +837,8 @@ end)
 
 ---Interrupt the currently running compilation command.
 ---
----@type fun()
-M.interrupt = a.void(function()
+---@async
+interrupt = function()
 	log.debug("calling interrupt()")
 
 	if not vim.g.compile_job_id then
@@ -865,7 +870,10 @@ M.interrupt = a.void(function()
 			bufnr = bufnr,
 		},
 	})
-end)
+end
+
+---@type fun()
+M.interrupt = utils.void(interrupt)
 
 ---Close the compilation buffer.
 function M.close_buffer()
@@ -906,8 +914,8 @@ M._gf = goto_file(false)
 
 M._CTRL_W_f = goto_file(true)
 
----@type fun(bufnr: integer, start_line: integer, end_line: integer)
-M._parse_errors = a.void(function(bufnr, start_line, end_line)
+---@async
+parse_errors = function(bufnr, start_line, end_line)
 	local config = require("compile-mode.config.internal")
 
 	local output_highlights = {}
@@ -924,7 +932,8 @@ M._parse_errors = a.void(function(bufnr, start_line, end_line)
 			if config.auto_jump_to_first_error and not has_auto_jumped then
 				has_auto_jumped = true
 				local dir = cdir.find_directory_for_line(linenum)
-				utils.jump_to_error(error, dir, {})
+				-- run in the background so a "Find this error in" prompt doesn't block parsing
+				utils.void(utils.jump_to_error)(error, dir, {})
 				error_cursor = linenum
 			end
 		else
@@ -964,7 +973,10 @@ M._parse_errors = a.void(function(bufnr, start_line, end_line)
 	errors.highlight(bufnr)
 	utils.highlight_command_outputs(bufnr, output_highlights)
 	vim.cmd.redrawstatus()
-end)
+end
+
+---@type fun(bufnr: integer, start_line: integer, end_line: integer)
+M._parse_errors = utils.void(parse_errors)
 
 function M._follow_cursor()
 	local compilation_buffer = vim.g.compilation_buffer
@@ -1018,7 +1030,7 @@ function M._follow_cursor()
 	vim.schedule(function()
 		local dir = cdir.find_directory_for_line(cursor_row)
 		vim.api.nvim_win_call(preview_win, function()
-			utils.jump_to_error(error, dir, {})
+			utils.void(utils.jump_to_error)(error, dir, {})
 		end)
 		vim.notify("Current locus from " .. vim.fn.bufname(compilation_buffer))
 	end)

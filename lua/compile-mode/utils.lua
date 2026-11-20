@@ -1,6 +1,20 @@
-local a = require("plenary.async")
+local async = vim.async
 
 local M = {}
+
+---Wrap an async function so it can be fired-and-forgotten, similar to `plenary.async.void`.
+---When called from synchronous code the task starts immediately; when called from
+---inside another task it is detached and starts on the next event-loop iteration.
+---Errors are reported rather than silently swallowed.
+---
+---@generic T
+---@param fn async fun(...: T...)
+---@return fun(...: T...)
+function M.void(fn)
+	return function(...)
+		async.run(fn, ...):detach():raise_on_error()
+	end
+end
 
 local compile_mode_ns = vim.api.nvim_create_namespace("compile-mode.nvim")
 
@@ -117,16 +131,14 @@ function M.matchlistpos(input, pattern, compiled_rx)
 	return result
 end
 
----@type fun(opts: table): string
-M.input = a.wrap(vim.ui.input, 2)
+---@type async fun(opts: table): string?
+M.input = async.wrap(2, vim.ui.input)
 
----@type fun()
-M.wait = a.wrap(vim.schedule, 1)
+---@type async fun()
+M.wait = async.wrap(1, vim.schedule)
 
----@type fun(ms: number)
-M.delay = a.wrap(function(timeout, callback)
-	vim.defer_fn(callback, timeout)
-end, 2)
+---@type async fun(ms: integer)
+M.delay = async.sleep
 
 ---@param bufnr integer
 ---@param opt string
@@ -256,8 +268,12 @@ end
 --- @type string|nil
 local last_corrected_dir = nil
 
----@type fun(error: CompileModeError, current_dir: string, smods: SMods)
-M.jump_to_error = a.void(function(error, current_dir, smods)
+---Must be called from inside an async task; use `M.void(M.jump_to_error)` from synchronous code.
+---@async
+---@param error CompileModeError
+---@param current_dir string
+---@param smods SMods
+function M.jump_to_error(error, current_dir, smods)
 	current_dir = string.gsub(current_dir or "", "/$", "")
 
 	local filename = error.filename.value
@@ -312,7 +328,7 @@ M.jump_to_error = a.void(function(error, current_dir, smods)
 
 	last_corrected_dir = dir
 	jump_to_file(nested_filename, error, smods)
-end)
+end
 
 function M.match_command_ouput(line, linenum)
 	local highlights = {}
